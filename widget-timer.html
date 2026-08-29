@@ -1,0 +1,643 @@
+<!DOCTYPE html>
+<html>
+<style>
+    body {
+        margin: 0px;
+        overflow: hidden;
+        background-color: rgba(0, 0, 0, 0);
+    }
+
+    .pop {
+        animation: popUpAndHide 7s ease forwards;
+    }
+
+    @keyframes popUpAndHide {
+        0% {
+            opacity: 0;
+            transform: translateY(20px);
+        }
+
+        10% {
+            opacity: 1;
+            transform: translateY(0);
+        }
+
+        80% {
+            opacity: 1;
+            transform: translateY(0);
+        }
+
+        100% {
+            opacity: 0;
+            transform: translateY(20px);
+            visibility: hidden;
+        }
+    }
+
+    /* Also used as the widget's default starting state (see <body> below),
+       so a fresh page load — e.g. OBS reloading this source when you
+       switch to a scene while a song is already mid-playback, with
+       "Shutdown source when not visible" enabled — never sits stuck fully
+       visible. It only reveals via a genuine pop-in on the next new track.
+
+       Also used as a JS-driven failsafe hide — see restart_pop_animation()
+       in the script. Wins over .pop via source order + !important so the
+       widget can always be forced away even if the CSS animation itself
+       gets stuck (e.g. OBS throttles a backgrounded browser source
+       mid-animation). */
+    .force-hidden {
+        opacity: 0 !important;
+        visibility: hidden !important;
+    }
+
+    .info {
+        overflow: hidden;
+        padding-left: 10px;
+        padding-right: 10px;
+    }
+
+    .widget {
+        padding: 8px;
+        background-color: rgb(44, 44, 44);
+        border-radius: 4px;
+        border-color: rgb(22, 22, 22);
+        height: 120px;
+        box-shadow: 0px 0px 5px black;
+        margin: 8px;
+        position: relative;
+        z-index: -2;
+    }
+
+    #cover {
+        height: 100%;
+        transition: background-image 0.8s ease-in-out;
+        aspect-ratio: 1;
+        background-size: cover;
+        border-radius: 4px;
+        box-shadow: 0 0 4px 4px rgba(0, 0, 0, .5) inset;
+        background-position: center;
+        background-repeat: no-repeat;
+    }
+
+    .image-box {
+        border-radius: 4px;
+        border-width: 1px;
+        height: 100%;
+        float: left;
+    }
+
+    .image-box img {
+        position: relative;
+        z-index: -1;
+        border-radius: 4px;
+    }
+
+    #title {
+        font-size: x-large;
+        font-weight: bold;
+    }
+
+    p {
+        font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        color: white;
+        margin: 0px;
+        padding-bottom: 2px;
+    }
+
+    #artist {
+        font-size: large;
+    }
+
+    #progressbar,
+    #progress {
+        background-color: gray;
+        height: 6px;
+        width: 100%;
+        margin-top: 5px;
+        border-radius: 2px;
+        transition: background-color 0.8s ease-in-out;
+    }
+
+    #progressbar {
+        position: relative;
+        margin-bottom: 4px;
+    }
+
+    #progress {
+        background-color: rgb(223, 253, 179);
+        width: 50%;
+        position: absolute;
+        top: -80%;
+    }
+
+    #timeline {
+        display: grid;
+        grid-template-columns: 1fr 20fr 1fr;
+        align-items: center;
+        place-items: center;
+    }
+
+    #length {
+        margin-left: 5px;
+        font-size: medium;
+    }
+
+    #time-passed {
+        margin-right: 5px;
+        font-size: medium;
+    }
+</style>
+
+<body class="force-hidden">
+    <div class="widget">
+        <div class="image-box">
+            <div id="cover"></div>
+        </div>
+        <div class="info">
+            <p id="title">&nbsp;</p>
+            <p id="artist">&nbsp;</p>
+            <div id="timeline">
+                <div>
+                    <p id="time-passed">0:00</p>
+                </div>
+                <div id="progressbar">
+                    <div id="progress"></div>
+                </div>
+                <div>
+                    <p id="length">0:00</p>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+
+<script>
+    const PAUSED_PLACEHOLDER = "Nothing playing";
+    const REFRESH_INTERVAL_MS = 200;
+    const FETCH_URL = 'http://localhost:1608/';
+
+    // Cover-art retry tuning. OBS-Tuna's local cover file can still be
+    // mid-download/mid-write when the metadata endpoint already reports
+    // the new track, so a single failed image load no longer gives up on
+    // the cover — see setCoverArtWithRetry() below. Checks are spaced a
+    // few seconds apart (rather than retried rapidly) to give the file
+    // time to actually finish writing between checks.
+    const COVER_MAX_ATTEMPTS = 5;
+    const COVER_RETRY_DELAY_MS = 3500;
+
+    // If OBS is set to "Shutdown source when not visible", switching to a
+    // scene containing this widget fully reloads the page, wiping all JS
+    // state (including the progress-interpolation clock). PLAYBACK_STATE_KEY
+    // persists the last known track + position to localStorage so a fresh
+    // load can restore and extrapolate from it immediately, instead of
+    // showing 0:00 until the first fetch resolves.
+    const PLAYBACK_STATE_KEY = 'tuna_widget_playback_state_v1';
+    // Ignore a cached state older than this — if OBS/Tuna was closed for a
+    // while, a stale cached position isn't worth resurrecting.
+    const PLAYBACK_STATE_MAX_AGE_MS = 5 * 60 * 1000;
+    // How far *behind* where we'd expect to be a new reading has to fall,
+    // for the same track, before it's treated as a possible glitch rather
+    // than a real seek/restart.
+    const BACKWARD_JUMP_TOLERANCE_MS = 3000;
+
+    const placeholder = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAMAAADDpiTIAAAAAXNSR0IB2cksfwAAAAlwSFlzAAALEwAACxMBAJqcGAAAAhBQTFRFUVFRUFBQUlJSU1NTVFRUVVVVVlZWV1dXWFhYWVlZWlpaW1tbXFxcXV1dXl5eX19fYGBgYWFhYmJiY2NjZGRkZWVlZmZmZ2dnaGhoaWlpampqa2trbGxsbW1tbm5ub29vcHBwcXFxcnJyc3NzdHR0dXV1dnZ2d3d3eHh4eXl5enp6e3t7fHx8fX19fn5+f39/gICAgYGBgoKCg4ODhISEhYWFhoaGh4eHiIiIiYmJioqKi4uLjIyMjY2Njo6Oj4+PkJCQkZGRkpKSk5OTlJSUlZWVlpaWl5eXmJiYmZmZmpqam5ubnJycnZ2dnp6en5+foKCgoaGhoqKio6OjpKSkpqamtLS0vLy8wsLCxsbGysrKz8/P09PT2NjY3Nzc2tra1dXV0dHRzMzMyMjIxMTEwMDAurq6q6urqKiov7+/19fX6Ojo9vb2////6urqsrKytra29PT0w8PDra2t1NTU8fHx/v7+qamp9/f3ycnJ5OTk3t7e4+Pj7+/vp6en/f393d3d/Pz88PDwpaWl8vLyxcXF7e3t+/v7rKysy8vL1tbW8/Pz39/fzs7Ou7u7wcHB7u7u5+fn5ubmqqqq6enp5eXl0tLS+fn5vb29zc3N4ODgs7Oz7Ozs4uLi9fX1sbGx0NDQ4eHhrq6u2dnZx8fH+vr6uLi4sLCwr6+vtbW1+Pj4vr6+29vbubm5t7e36+vrbKXMhAAAM9hJREFUeJztnYmbJEW19pHZN2Yfhm1QkOnu2rL2vbuW3rtnenqmBwZERVxQkQaRy7ggqygIIgKKuCGi3nvVq9+/+MU5JxIyMiurMrOnu7Jq8rzP48Piw1RmvL8850RkZJxlbmGxWCwWi8VisVgx1mc/ccsutt966a9fu3Xv27Nm7d5/Q/gMHDhwUOiR0GHRE6Ta3jrKGrh4TtD1oFrgG7gkT94Obe/cKY3fv3rVL2Ex+OwG45dZdwvq94PrBQ8Lq244eO3b8xMmTp06dPn3mzO23nz17h9Cdd955l9DdqHtYIyLyA5wRBoFPZ8/efvuZV6dpnsfvQZz8d+6Z1d+xZ48Zf16b+c89+N25v4/j5+6/99eM13w7N0/uVq80K6p0y5Vp5L1Xg/AABOAwqN6kE4AAAAJRU5Inj5";
+    var last_cover = '';
+    var last_artist = '';
+    var last_title = '';
+    var first_load = true;
+
+    // Progress interpolation state — works around Tuna only reporting a
+    // fresh 'progress' value on some updates, not on every poll.
+    var last_raw_progress = 0;
+    var last_raw_progress_time = Date.now();
+    // Counts consecutive readings that look like an unexpected backward
+    // jump for the same track (see BACKWARD_JUMP_TOLERANCE_MS below) —
+    // used to ignore a single glitchy reading but accept it if it repeats.
+    var suspect_reset_streak = 0;
+
+    // Cover-art request tracking. `last_cover_key` identifies what is
+    // currently on screen; `pending_cover_key` identifies what a retry
+    // chain is currently trying to load. `cover_request_id` invalidates
+    // any in-flight retry chain that has been superseded by a newer one
+    // (e.g. the track changed again before the old cover finished
+    // loading), so a slow, stale image can never clobber a fresher one.
+    var last_cover_key = '';
+    var pending_cover_key = '';
+    var cover_request_id = 0;
+
+    function format_ms(s) {
+        if (!s)
+            return "0:00";
+        var ms = s % 1000;
+        s = Math.floor((s - ms) / 1000);
+        var secs = s % 60;
+        s = (s - secs) / 60;
+        var mins = s % 60;
+        var hrs = (s - mins) / 60;
+
+        if (secs < 10)
+            secs = '0' + secs;
+
+        if (hrs > 0) {
+            if (mins < 10)
+                mins = '0' + mins;
+            return hrs + ':' + mins + ':' + secs;
+        }
+        return mins + ':' + secs;
+    }
+
+    function calculate_brightness(packed_rgb) {
+        let rgb = unpack_rgb(packed_rgb);
+        const r = rgb[0] / 255;
+        const g = rgb[1] / 255;
+        const b = rgb[2] / 255;
+
+        const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+        return luminance;
+    }
+
+    function unpack_rgb(packed) {
+        const r = (packed >> 16) & 0xFF;
+        const g = (packed >> 8) & 0xFF;
+        const b = packed & 0xFF;
+        return [r, g, b];
+    }
+
+    function pack_rgb(r, g, b) {
+        return (r << 16) | (g << 8) | b;
+    }
+
+    function increase_brightness(rgb, amount) {
+        const [r, g, b] = rgb;
+
+        const luminance = (0.299 * r) + (0.587 * g) + (0.114 * b);
+
+        const increasedR = Math.min(r + (amount * (255 - luminance) / 255), 255);
+        const increasedG = Math.min(g + (amount * (255 - luminance) / 255), 255);
+        const increasedB = Math.min(b + (amount * (255 - luminance) / 255), 255);
+
+        return [increasedR, increasedG, increasedB];
+    }
+
+    function extract_color_palette(url, num_colors) {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.crossOrigin = "Anonymous";
+
+            img.onload = function () {
+                const canvas = document.createElement("canvas");
+                const ctx = canvas.getContext("2d");
+                const colorCounts = {};
+
+                canvas.width = img.width;
+                canvas.height = img.height;
+
+                ctx.drawImage(img, 0, 0);
+
+                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+
+                for (let i = 0; i < imageData.length; i += 4) {
+                    const r = imageData[i];
+                    const g = imageData[i + 1];
+                    const b = imageData[i + 2];
+                    const color = pack_rgb(r, g, b);
+
+                    colorCounts[color] = (colorCounts[color] || 0) + 1;
+                }
+
+                const sortedColors = Object.keys(colorCounts).sort(
+                    (a, b) => colorCounts[b] - colorCounts[a]
+                );
+
+                resolve(sortedColors.slice(0, num_colors));
+            };
+
+            img.onerror = function () {
+                reject(new Error("Failed to load image."));
+            };
+
+            img.src = url;
+        });
+    }
+
+    // How long the popUpAndHide animation runs, and how much extra grace
+    // time to give it before the JS failsafe steps in. Keep POP_ANIMATION_MS
+    // in sync with the "7s" in the .pop animation rule above.
+    const POP_ANIMATION_MS = 7000;
+    const POP_FAILSAFE_BUFFER_MS = 1000;
+    var pop_failsafe_timer = null;
+
+    function restart_pop_animation() {
+        var body = document.body;
+
+        // Cancel any failsafe hide left over from a previous trigger so it
+        // can't fire early and cut off this fresh animation.
+        if (pop_failsafe_timer) {
+            clearTimeout(pop_failsafe_timer);
+            pop_failsafe_timer = null;
+        }
+
+        body.classList.remove('force-hidden');
+        body.classList.remove('pop');
+        void body.offsetWidth;
+        body.classList.add('pop');
+
+        // Failsafe: if playback pauses/resumes rapidly (e.g. a YouTube
+        // "are you still there?" prompt), or OBS throttles a backgrounded
+        // browser source mid-animation, the popUpAndHide animation can end
+        // up stuck visible instead of completing its hide keyframe. This
+        // timer forces the widget hidden a little after the animation
+        // should have finished, regardless of the animation's own state,
+        // so it can never get stuck on screen until the next track change.
+        pop_failsafe_timer = setTimeout(() => {
+            body.classList.add('force-hidden');
+            pop_failsafe_timer = null;
+        }, POP_ANIMATION_MS + POP_FAILSAFE_BUFFER_MS);
+    }
+
+    // Extra tidy-up: once the animation completes normally, clear the
+    // pending failsafe since it's no longer needed. Not required for
+    // correctness (forcing an already-hidden element to stay hidden is
+    // harmless) but avoids a needless dangling timer.
+    document.body.addEventListener('animationend', function (e) {
+        if (e.animationName === 'popUpAndHide' && pop_failsafe_timer) {
+            clearTimeout(pop_failsafe_timer);
+            pop_failsafe_timer = null;
+        }
+    });
+
+    // Persists the currently-playing track + trusted position so a page
+    // reload (see PLAYBACK_STATE_KEY above) can restore it immediately.
+    // Called only with an accepted (non-glitchy) position — see fetch_data().
+    function save_playback_state(data, position, captured_at) {
+        try {
+            localStorage.setItem(PLAYBACK_STATE_KEY, JSON.stringify({
+                title: data['title'],
+                artists: data['artists'],
+                album: data['album'],
+                cover_url: data['cover_url'],
+                duration: data['duration'],
+                raw_progress: position,
+                captured_at: captured_at
+            }));
+        } catch (e) {
+            // localStorage unavailable/full — this cache is a cosmetic
+            // reload-smoothing nicety, not required data, so just skip it.
+        }
+    }
+
+    // Restores title/artist/cover/progress from the last cached playback
+    // state (if any, and not too stale) immediately on script load, before
+    // the first real fetch has had a chance to resolve. The cached position
+    // is extrapolated forward by the real wall-clock time that has passed
+    // since it was captured, so the display picks up close to where the
+    // track actually is by now rather than restarting from that old spot.
+    function hydrate_from_cached_state() {
+        try {
+            var raw = localStorage.getItem(PLAYBACK_STATE_KEY);
+            if (!raw)
+                return;
+
+            var cached = JSON.parse(raw);
+            var age = Date.now() - (cached.captured_at || 0);
+            if (!cached.title || age > PLAYBACK_STATE_MAX_AGE_MS)
+                return;
+
+            var artists = '';
+            var arr = cached.artists || [];
+            for (var i = 0; i < arr.length; i++) {
+                artists += arr[i];
+                if (i < arr.length - 1)
+                    artists += ', ';
+            }
+
+            document.getElementById('title').innerText = cached.title;
+
+            var artistLine = '';
+            if (artists != '')
+                artistLine += "<i>by</i> " + artists + " ";
+            if (cached.album != undefined && cached.album != artists)
+                artistLine += "<i>on</i> " + cached.album;
+            document.getElementById('artist').innerHTML = artistLine == '' ? "&nbsp;" : artistLine;
+
+            if (cached.cover_url) {
+                document.getElementById('cover').style.backgroundImage = `url(${cached.cover_url})`;
+                last_cover = cached.cover_url;
+            }
+
+            last_title = cached.title;
+            last_artist = artists;
+            // Leave last_cover_key/pending_cover_key alone — the first real
+            // fetch will still run the normal cover-verification/retry
+            // logic on top of this, in case the cached URL is now stale.
+
+            last_raw_progress = Math.min(cached.raw_progress + age, cached.duration || cached.raw_progress);
+            last_raw_progress_time = Date.now();
+
+            var length = cached.duration;
+            document.getElementById('progress').style.width = (length ? (last_raw_progress / length) * 100 : 0) + '%';
+            document.getElementById('length').innerText = format_ms(length);
+            document.getElementById('time-passed').innerText = format_ms(last_raw_progress);
+
+            // We've already visually "loaded" via the cache, so the first
+            // real fetch shouldn't treat this as a fresh reveal (e.g. no
+            // pop-in animation on the timer widget for a track that was
+            // already playing before the reload).
+            first_load = false;
+        } catch (e) {
+            // Corrupt/unavailable cache — just skip hydration and let the
+            // normal fetch cycle populate everything as usual.
+        }
+    }
+
+    // Loads a cover image, verifying it actually decodes before it's
+    // applied. If OBS-Tuna hasn't finished writing/serving the file yet
+    // this retries with a short, capped exponential backoff. If every
+    // attempt in this chain fails, it does NOT mark the cover as done —
+    // it just clears `pending_cover_key`, so the very next poll (up to
+    // REFRESH_INTERVAL_MS later) sees the cover still doesn't match what's
+    // on screen and kicks off a brand new retry chain automatically. In
+    // other words: it never permanently gives up on a track's cover art.
+    function setCoverArtWithRetry(coverUrl, coverKey, attempt, requestId) {
+        const cacheBustedUrl = coverUrl + (coverUrl.indexOf('?') === -1 ? '?' : '&') + '_t=' + Date.now();
+
+        const testImg = new Image();
+
+        testImg.onload = function () {
+            if (requestId !== cover_request_id)
+                return; // a newer cover request has taken over, drop this one
+
+            setTimeout(() => {
+                if (requestId !== cover_request_id)
+                    return;
+                document.getElementById('cover').style.backgroundImage = `url(${cacheBustedUrl})`;
+                last_cover = coverUrl;
+                last_cover_key = coverKey;
+                pending_cover_key = '';
+            }, 300);
+
+            extract_color_palette(cacheBustedUrl, 10).then(palette => {
+                if (requestId !== cover_request_id)
+                    return;
+
+                var brightest_value = 0;
+                var packed_rgb = palette[0];
+                for (var i = 0; i < palette.length; i++) {
+                    let b = calculate_brightness(palette[i]);
+                    if (b > brightest_value && b < 0.85) {
+                        packed_rgb = palette[i];
+                        brightest_value = b;
+                    }
+                }
+                let rgb = unpack_rgb(packed_rgb);
+                if (brightest_value < 0.4) {
+                    rgb = increase_brightness(rgb, 0.2);
+                }
+                document.getElementById('progress').style.backgroundColor = `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+            }).catch(function () {
+                // Palette extraction failed (e.g. transient CORS/read issue) —
+                // the cover image itself already loaded fine, so just keep
+                // the current progress-bar color.
+            });
+        };
+
+        testImg.onerror = function () {
+            if (requestId !== cover_request_id)
+                return; // superseded — a new track/cover already took over
+
+            if (attempt < COVER_MAX_ATTEMPTS) {
+                var delay = COVER_RETRY_DELAY_MS;
+                setTimeout(() => {
+                    setCoverArtWithRetry(coverUrl, coverKey, attempt + 1, requestId);
+                }, delay);
+            } else {
+                // Give up on THIS chain only. Leave last_cover_key untouched
+                // (still stale) and clear pending_cover_key so fetch_data's
+                // next tick starts a fresh chain instead of leaving a broken
+                // cover permanently on screen.
+                if (pending_cover_key === coverKey)
+                    pending_cover_key = '';
+            }
+        };
+
+        testImg.src = cacheBustedUrl;
+    }
+
+    function fetch_data() {
+        fetch(FETCH_URL)
+            .then(response => response.json())
+            .then(data => {
+                var artists = '';
+                var array = data['artists'] || [];
+                for (var i = 0; i < array.length; i++) {
+                    artists += array[i];
+                    if (i < array.length - 1)
+                        artists += ', ';
+                }
+
+                if (data['title'] != last_title) {
+                    if (!data['title'])
+                        document.getElementById('title').innerText = PAUSED_PLACEHOLDER;
+                    else
+                        document.getElementById('title').innerText = data['title'];
+
+                    if (!first_load && data['title']) {
+                        restart_pop_animation();
+                    }
+                    first_load = false;
+                }
+
+                if (data['cover_url'] == undefined ||
+                    data['cover_url'] == '') {
+                    document.getElementById('cover').style.backgroundImage = `url(${placeholder})`;
+                    last_cover = '';
+                    last_cover_key = '';
+                    pending_cover_key = '';
+                } else {
+                    // Identify a cover by URL + title + artists together, since
+                    // some sources (e.g. MPD) reuse the same cover path across
+                    // tracks — the composite key still changes so we re-fetch
+                    // and re-apply the (cache-busted) image.
+                    var cover_key = data['cover_url'] + '|' + data['title'] + '|' + artists;
+
+                    if (cover_key !== last_cover_key && cover_key !== pending_cover_key) {
+                        pending_cover_key = cover_key;
+                        cover_request_id++;
+                        setCoverArtWithRetry(data['cover_url'], cover_key, 1, cover_request_id);
+                    }
+                }
+
+                if (artists != last_artist) {
+                    var artistLine = '';
+                    if (artists != '')
+                        artistLine += "<i>by</i> " + artists + " ";
+
+                    if (data['album'] != undefined &&
+                        data['album'] != artists)
+                        artistLine += "<i>on</i> " + data['album'];
+
+                    artistLine == '' ? document.getElementById('artist').innerHTML = "&nbsp;" : document.getElementById('artist').innerHTML = artistLine
+                }
+
+                var length = data['duration'];
+                var raw_progress = data['progress'];
+
+                if (raw_progress !== last_raw_progress) {
+                    var predicted = last_raw_progress + (Date.now() - last_raw_progress_time);
+                    var looks_like_reset = (data['title'] === last_title) &&
+                        (predicted > BACKWARD_JUMP_TOLERANCE_MS) &&
+                        (raw_progress < predicted - BACKWARD_JUMP_TOLERANCE_MS);
+
+                    if (looks_like_reset && suspect_reset_streak < 1) {
+                        // Same track, but progress suddenly jumped well
+                        // backward — likely a transient glitch (e.g. Tuna
+                        // briefly re-syncing with the media source) rather
+                        // than a real seek/restart. Ignore it once and keep
+                        // extrapolating from where we were; if it happens
+                        // again next poll (~200ms later) we accept it below.
+                        suspect_reset_streak++;
+                    } else {
+                        last_raw_progress = raw_progress;
+                        last_raw_progress_time = Date.now();
+                        suspect_reset_streak = 0;
+                    }
+                }
+
+                var progress = data['title']
+                    ? Math.min(last_raw_progress + (Date.now() - last_raw_progress_time), length || last_raw_progress)
+                    : raw_progress;
+
+                document.getElementById('progress').style.width = (length ? (progress / length) * 100 : 0) + '%';
+
+                document.getElementById('length').innerText = format_ms(length);
+                document.getElementById('time-passed').innerText = format_ms(progress);
+
+                last_artist = artists;
+                last_title = data['title'];
+
+                // Keep the reload-hydration cache up to date. Nothing
+                // playing → drop the cache so a reload doesn't resurrect a
+                // "ghost" track that was actually paused/stopped before the
+                // scene switch.
+                if (data['title']) {
+                    save_playback_state(data, last_raw_progress, last_raw_progress_time);
+                } else {
+                    try { localStorage.removeItem(PLAYBACK_STATE_KEY); } catch (e) { }
+                }
+            })
+            .catch(function () {
+            });
+    }
+
+    // Restore last known playback position from cache first (see
+    // hydrate_from_cached_state() above) so a page reload never has to sit
+    // on the blank default markup at all. Then fetch once immediately so
+    // we get real, live data right away too, instead of waiting for the
+    // first REFRESH_INTERVAL_MS timer tick.
+    hydrate_from_cached_state();
+    fetch_data();
+    setInterval(fetch_data, REFRESH_INTERVAL_MS);
+</script>
+
+</html>
