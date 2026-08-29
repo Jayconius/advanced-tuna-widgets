@@ -69,20 +69,29 @@ whether the widget stays visible or auto-hides.
 
 ## ⬇️ Download
 
-**Option A — Direct file download (easiest for most people):**
+**Option A — Latest release (recommended):**
+
+Go to the [Releases page](https://github.com/Jayconius/advanced-tuna-widgets/releases/latest)
+and download `widget-onscreen.html` and `widget-timer.html` from the
+**Assets** section. This gives you a stable, versioned copy that won't
+change out from under you — the safest option for most people.
+
+**Option B — Direct file download (always the latest `main` branch):**
 
 Right-click a link below → *Save Link As…* → save it somewhere you'll
-remember (e.g. alongside your other OBS overlay files):
+remember (e.g. alongside your other OBS overlay files). Note this always
+points at the newest code on `main`, which may be ahead of the latest
+tagged release:
 
 - [⬇ widget-onscreen.html](https://raw.githubusercontent.com/Jayconius/advanced-tuna-widgets/main/widget-onscreen.html)
 - [⬇ widget-timer.html](https://raw.githubusercontent.com/Jayconius/advanced-tuna-widgets/main/widget-timer.html)
 
-**Option B — Download the whole repo as a ZIP:**
+**Option C — Download the whole repo as a ZIP:**
 
 Click the green **`<> Code`** button at the top of this repo → **Download ZIP**
 → extract it anywhere.
 
-**Option C — Clone with Git:**
+**Option D — Clone with Git:**
 
 ```bash
 git clone https://github.com/Jayconius/advanced-tuna-widgets.git
